@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Customer input files — per-engagement data, not part of the tool
+Excel/CustomerBOM/Customer-*.xlsx
+
+# Excel temp/lock files created while a workbook is open
+~$*.xl*
