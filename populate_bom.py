@@ -10,8 +10,8 @@ are preserved byte-for-byte — openpyxl is used only for reading source files.
 """
 
 import glob
-import io
 import os
+import re
 import shutil
 import zipfile
 from xml.etree import ElementTree as ET
@@ -29,6 +29,99 @@ TARGET_SHEET = "OCI_OptA"
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 ET.register_namespace("", NS)
 
+# Correct namespace declarations for Excel-generated worksheet XML.
+# Python's ElementTree renames prefixes (mc→ns1, xr→ns2, etc.) and drops
+# declarations for namespaces only referenced in attribute values (x14ac, xr2, xr3).
+# This breaks mc:Ignorable, which must reference declared namespace prefixes.
+# The template below is used to repair any file that was previously processed
+# by the old script, and is the authoritative header for future writes.
+_CORRECT_NS_ATTRS = (
+    'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+    'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" '
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'mc:Ignorable="x14ac xr xr2 xr3" '
+    'xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" '
+    'xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" '
+    'xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2" '
+    'xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3"'
+)
+
+# Canonical prefix for each namespace URI used in Excel-generated worksheets
+_NS_URI_TO_PREFIX = {
+    "http://schemas.openxmlformats.org/markup-compatibility/2006": "mc",
+    "http://schemas.microsoft.com/office/spreadsheetml/2014/revision": "xr",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships": "r",
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing": "xdr",
+    "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main": "x14",
+    "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac": "x14ac",
+    "http://schemas.microsoft.com/office/spreadsheetml/2015/revision2": "xr2",
+    "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3": "xr3",
+}
+
+
+# When a file was partially repaired (header fixed, body still has nsN: uses),
+# we need a fallback to map generated prefix names back to canonical ones.
+# ET always encounters these namespaces in the same order for Excel worksheets.
+_NS_FALLBACK_MAP = {"ns1": "mc", "ns2": "xr", "ns3": "r", "ns4": "xdr"}
+
+
+def _repair_worksheet_header(raw_bytes):
+    """
+    Restore correct Excel namespace declarations if the file was previously
+    written by Python's ElementTree (which renames prefixes to ns1, ns2, …
+    throughout the entire XML, and drops declarations for prefixes only
+    referenced in mc:Ignorable attribute values).
+    Also restores the standalone="yes" XML declaration if missing.
+    Returns raw_bytes unchanged if no repair is needed.
+    """
+    text = raw_bytes.decode("utf-8")
+
+    # Fix XML declaration (ET uses single quotes and omits standalone)
+    text = re.sub(
+        r"<\?xml[^?]*\?>",
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        text,
+        count=1,
+    )
+
+    # Check whether any generated-prefix patterns remain anywhere in the file.
+    # We must check the body too — a file may have had its header already
+    # partially repaired while the body still contains nsN: attribute names.
+    has_ns_decls = bool(re.search(r'xmlns:ns\d+=', text))
+    has_ns_uses = bool(re.search(r'(?<![a-z-])ns\d+:', text))
+    if not has_ns_decls and not has_ns_uses:
+        return text.encode("utf-8")  # already fully correct
+
+    # Build mapping: generated prefix (ns1, ns2, …) → canonical Excel prefix.
+    # Derive from xmlns:nsN="uri" declarations if they are still present;
+    # fall back to the known ordering for Excel worksheets otherwise.
+    ns_map = dict(_NS_FALLBACK_MAP)  # start with fallback
+    for m in re.finditer(r'xmlns:(ns\d+)="([^"]*)"', text):
+        gen_prefix, uri = m.group(1), m.group(2)
+        ns_map[gen_prefix] = _NS_URI_TO_PREFIX.get(uri, gen_prefix)
+
+    # Replace every nsN: occurrence throughout the entire XML
+    # (ET renames prefixes in element/attribute names everywhere, not just the root)
+    for gen_prefix in sorted(ns_map, reverse=True):  # longer keys first to avoid partial matches
+        canonical = ns_map[gen_prefix]
+        text = text.replace(f"xmlns:{gen_prefix}=", f"xmlns:{canonical}=")
+        text = text.replace(f"{gen_prefix}:", f"{canonical}:")
+
+    # Rewrite the root element's opening tag with the full set of namespace
+    # declarations, adding back any that ET dropped (x14ac, xr2, xr3).
+    root_tag_match = re.search(r"<worksheet\b([^>]*)>", text, re.DOTALL)
+    if root_tag_match:
+        # uid may already be xr:uid (if header was previously repaired) or xr:uid (after rename above)
+        uid_match = re.search(r'xr:uid="(\{[^}]+\})"', root_tag_match.group(1))
+        uid = uid_match.group(1) if uid_match else ""
+        uid_attr = f' xr:uid="{uid}"' if uid else ""
+        correct_tag = f"<worksheet {_CORRECT_NS_ATTRS}{uid_attr}>"
+        text = text[: root_tag_match.start()] + correct_tag + text[root_tag_match.end() :]
+
+    return text.encode("utf-8")
+
 # Map 1-based column index → Excel letter(s)
 def col_letter(n):
     letters = ""
@@ -40,6 +133,81 @@ def col_letter(n):
 SKU_COL_LETTER = col_letter(SKU_COL_IDX)   # "B"
 QTY_COL_LETTER = col_letter(QTY_COL_IDX)   # "J"
 VISIBILITY_COL_LETTER = "AB"  # col 28 — BOM/FPL macro reads this: "ROW"=visible, "BLANK"=hidden
+
+
+def verify_template_layout(zf, sheet_inner_path):
+    """
+    Check that the target sheet still has the expected row/column layout.
+    Prints a warning (but does not abort) if anything looks different from
+    the baseline so you know to review before trusting the output.
+    Returns True if all checks pass.
+    """
+    raw = zf.read(sheet_inner_path)
+    root = ET.fromstring(raw)
+    sheet_data = root.find(f"{{{NS}}}sheetData")
+    if sheet_data is None:
+        print("  LAYOUT WARNING: no <sheetData> found in sheet")
+        return False
+
+    row_map = {int(r.get("r")): r for r in sheet_data.iter(f"{{{NS}}}row")}
+    ok = True
+
+    # 1. Check the header row immediately above the data range
+    header_row = row_map.get(SKU_START_ROW - 1)
+    if header_row is None:
+        print(f"  LAYOUT WARNING: row {SKU_START_ROW - 1} (header) is missing")
+        ok = False
+
+    # 2. Check that the first data row has a VLOOKUP formula in column C
+    #    referencing column B — confirms SKU column hasn't moved
+    first_data_row = row_map.get(SKU_START_ROW)
+    if first_data_row is not None:
+        c_cell = next(
+            (c for c in first_data_row if c.get("r") == f"C{SKU_START_ROW}"), None
+        )
+        if c_cell is not None:
+            formula = c_cell.find(f"{{{NS}}}f")
+            if formula is not None and formula.text:
+                f_text = formula.text
+                if f"B{SKU_START_ROW}" not in f_text or "VLOOKUP" not in f_text.upper():
+                    print(
+                        f"  LAYOUT WARNING: C{SKU_START_ROW} formula has changed — "
+                        f"SKU column may have moved. Formula: {f_text[:80]}"
+                    )
+                    ok = False
+            else:
+                print(f"  LAYOUT WARNING: C{SKU_START_ROW} has no formula — layout may have changed")
+                ok = False
+        else:
+            print(f"  LAYOUT WARNING: C{SKU_START_ROW} cell not found — layout may have changed")
+            ok = False
+    else:
+        print(f"  LAYOUT WARNING: row {SKU_START_ROW} not found — data range may have shifted")
+        ok = False
+
+    # 3. Confirm the AB column visibility formula is still present on a data row
+    ab_found = False
+    for rn in range(SKU_START_ROW, min(SKU_START_ROW + 5, SKU_END_ROW + 1)):
+        row_elem = row_map.get(rn)
+        if row_elem is None:
+            continue
+        ab_cell = next(
+            (c for c in row_elem if c.get("r") == f"{VISIBILITY_COL_LETTER}{rn}"), None
+        )
+        if ab_cell is not None and ab_cell.find(f"{{{NS}}}f") is not None:
+            ab_found = True
+            break
+    if not ab_found:
+        print(
+            f"  LAYOUT WARNING: {VISIBILITY_COL_LETTER} column visibility formula not found "
+            f"in rows {SKU_START_ROW}–{SKU_START_ROW + 4} — BOM/FPL macro may not work"
+        )
+        ok = False
+
+    if ok:
+        print(f"  Layout check passed: SKU→{SKU_COL_LETTER}, Qty→{QTY_COL_LETTER}, "
+              f"data rows {SKU_START_ROW}–{SKU_END_ROW}, visibility→{VISIBILITY_COL_LETTER}")
+    return ok
 
 
 def scrape_source(path):
@@ -123,6 +291,11 @@ def populate_target(path, pairs):
 
     Every byte of the .xlsm that is not the target sheet XML is copied
     verbatim, so drawings, shapes, VBA, and all other content are preserved.
+
+    To avoid namespace corruption by Python's ElementTree (which drops
+    namespace declarations for prefixes only referenced in attribute values,
+    such as x14ac/xr2/xr3 in mc:Ignorable), we preserve everything outside
+    <sheetData> verbatim and only parse/modify the sheetData section.
     """
     tmp_path = path + ".tmp"
 
@@ -130,14 +303,33 @@ def populate_target(path, pairs):
         sheet_inner_path = _sheet_xml_path(zin)
         raw_sheet = zin.read(sheet_inner_path)
 
-        # --- Parse and edit the sheet XML ---
-        ET.register_namespace("", NS)
-        # Preserve all namespaces by parsing with full namespace awareness
-        root = ET.fromstring(raw_sheet)
+        # Repair namespace declarations if the file was previously processed
+        # by Python's ElementTree (which mangles prefix names and drops some).
+        raw_sheet = _repair_worksheet_header(raw_sheet)
 
-        sheet_data = root.find(f"{{{NS}}}sheetData")
-        if sheet_data is None:
-            raise ValueError("No <sheetData> element found in sheet XML")
+        # --- Split: preserve everything outside <sheetData> verbatim ---
+        sd_close_tag = b"</sheetData>"
+        # sheetData may or may not have attributes (e.g. xmlns="..." from a prior run)
+        sd_open_match = re.search(rb"<sheetData(?:\s[^>]*)?>", raw_sheet)
+        sd_end_idx = raw_sheet.find(sd_close_tag)
+        if sd_open_match is None or sd_end_idx == -1:
+            raise ValueError("Could not locate <sheetData>...</sheetData> in sheet XML")
+        sd_start = sd_open_match.start()
+        sd_open_end = sd_open_match.end()      # byte offset just after the opening tag
+        sd_end = sd_end_idx + len(sd_close_tag)
+
+        before_sd = raw_sheet[:sd_start]
+        after_sd = raw_sheet[sd_end:]
+        inner_content = raw_sheet[sd_open_end:sd_end_idx]  # rows between the tags
+
+        # Parse ONLY the sheetData section; inject xmlns so ET resolves element names.
+        ET.register_namespace("", NS)
+        raw_sd = (
+            f'<sheetData xmlns="{NS}">'.encode()
+            + inner_content
+            + sd_close_tag
+        )
+        sheet_data = ET.fromstring(raw_sd)
 
         # Build lookup: row_number → <row> element
         row_map = {int(r.get("r")): r for r in sheet_data.iter(f"{{{NS}}}row")}
@@ -212,13 +404,38 @@ def populate_target(path, pairs):
                 r.append(c)
             sheet_data.append(r)
 
-        new_sheet_xml = ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+        # Serialize only the sheetData (no XML declaration; before_sd has the original one)
+        new_sd_bytes = ET.tostring(sheet_data, encoding="unicode").encode("utf-8")
+
+        # Reconstruct: original header + new sheetData + original trailer
+        new_sheet_xml = before_sd + new_sd_bytes + after_sd
 
         # --- Repack ZIP, replacing only the sheet XML ---
+        # calcChain.xml is excluded and fullCalcOnLoad is set in workbook.xml so
+        # Excel performs a full recalculation on open — VLOOKUP results populate
+        # immediately and stale cached values from prior runs are cleared.
+        wb_xml_path = "xl/workbook.xml"
+        raw_wb = zin.read(wb_xml_path).decode("utf-8")
+        # Ensure fullCalcOnLoad="1" on the <calcPr> element so Excel recalcs on open
+        if "<calcPr" in raw_wb:
+            raw_wb = re.sub(
+                r'(<calcPr\b[^>]*?)(\s*/?>)',
+                lambda m: (
+                    m.group(1) + ' fullCalcOnLoad="1"' + m.group(2)
+                    if 'fullCalcOnLoad' not in m.group(1)
+                    else m.group(0)
+                ),
+                raw_wb,
+            )
+
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
-                if item.filename == sheet_inner_path:
+                if item.filename == "xl/calcChain.xml":
+                    continue  # dropped — forces Excel to recalc on open
+                elif item.filename == sheet_inner_path:
                     zout.writestr(item, new_sheet_xml)
+                elif item.filename == wb_xml_path:
+                    zout.writestr(item, raw_wb.encode("utf-8"))
                 else:
                     zout.writestr(item, zin.read(item.filename))
 
@@ -254,6 +471,12 @@ def main():
             continue
 
         print(f"[Processing] {basename} -> {target_filename}")
+
+        # Verify the template layout before writing — catches sheet redesigns early
+        with zipfile.ZipFile(target_path, "r") as zf:
+            sheet_path = _sheet_xml_path(zf)
+            verify_template_layout(zf, sheet_path)
+
         pairs = scrape_source(src_path)
 
         if not pairs:
