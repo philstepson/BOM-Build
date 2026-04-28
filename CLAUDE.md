@@ -4,13 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This project automates the conversion of Oracle Cloud pricing estimates into sales-ready Bills of Materials (BOMs). An enterprise cloud architect collects resource consumption data, sizes current-to-future-state migrations, and outputs `Customer-[name].xlsx` files from Oracle's pricing calculator. The automation script populates pre-built `Cloud-BOM-[name].xlsm` templates so sales teams get structured, formula-driven pricing workbooks.
+This project converts Oracle Cloud pricing calculator exports into styled, formula-driven sales BOMs that salespeople and business development teams can use directly in Excel. An enterprise cloud architect sizes a customer's workload using Oracle's online pricing tool and exports the result as a `.xlsx` file. The automation script reads that export and produces a clean, customer-specific BOM workbook — no manual formatting required.
 
 ## Essential Commands
 
 ```bash
-# Run the BOM populator (processes all customers in one pass)
-python3 populate_bom.py
+# Process all calculator exports found in Excel/
+python3 generate_bom.py
+
+# Process a specific file
+python3 generate_bom.py "Excel/Calculator-SKUs .xlsx"
 ```
 
 **Dependency**: `openpyxl` (Python 3). Install if missing: `pip3 install openpyxl`
@@ -18,62 +21,113 @@ python3 populate_bom.py
 ## Architecture & File Layout
 
 ```
-Excel/                          # Reference/tool workbooks (not customer-specific)
-  Commercial_BOM_Modeling_Tool_*.xlsm
-  Commercial_Pricing_Calc_*.xlsm
-  Consumption_Modeling_Tool_*.xlsm
-  Commercial_Cloud_Modeling_Tool_*.xlsm
+Excel/                          # Drop calculator exports here
+  [CustomerName].xlsx           # Source: Oracle pricing calculator export
 
-Excel/CustomerBOM/              # Per-customer working directory
-  Customer-[name].xlsx          # Source: Oracle pricing calculator export
-  Cloud-BOM-[name].xlsm         # Target: macro-enabled sales BOM template
+Excel/CustomerBOM/              # Script writes output here
+  [CustomerName].xlsx           # Output: styled sales BOM workbook
 
-populate_bom.py                 # Automation script
+Excel/SAMPLE.xlsx               # Reference: target column/formula layout example
+
+generate_bom.py                 # Main script (replaces populate_bom.py)
+populate_bom.py                 # Legacy script — retained for reference only
 ```
 
 ## Data Flow
 
-1. **Source** (`Customer-[name].xlsx`): Single sheet (e.g. "PAAS") exported from Oracle's pricing calculator. SKUs are in **Column A** (alphanumeric, always start with `B`). Quantities are in **Column C** ("Part Qty").
+### 1. Source — Oracle Calculator Export (`[CustomerName].xlsx`)
 
-2. **Target** (`Cloud-BOM-[name].xlsm`): Macro-enabled workbook with 15 sheets. The script writes to the **`OCI_OptA`** sheet only:
-   - SKU → **Column B**, rows 17–81
-   - Quantity → **Column J**, rows 17–81
-   - All other columns (C–I, K–L) contain VLOOKUP/formula logic that auto-populates from a `PriceList_OCI` reference table — do not overwrite them.
+Single sheet (e.g. `PAAS`) exported from Oracle's online pricing calculator.
 
-3. **Script logic** (`populate_bom.py`): Globs `Customer-*.xlsx`, matches each to its `Cloud-BOM-*.xlsm` by customer name, then for each pair:
-   - Unhides all rows 17–81 (so the file opens in Full Price List state)
-   - Clears B17:B81, J17:J81, and resets the AB visibility cache
-   - Writes scraped SKU/qty pairs sequentially from row 17
-   - Stamps column AB with "ROW" (populated rows) or "BLANK" (empty rows)
+| Column | Header | Content |
+|--------|--------|---------|
+| A | Part | SKU (alphanumeric, always starts with `B`). Blank on category-header rows. |
+| B | Description | Product name. On category-header rows this is the group name. |
+| C | Part Qty | Quantity of the part |
+| D | Instance Qty | Number of instances |
+| E | Usage Qty | Hours per month (744) or 1 for storage/flat |
+| F | Unit Price | List price per unit |
+| G | Monthly Cost | Calculated by Oracle's tool (used for reconciliation only) |
 
-## Write Strategy — ZIP/XML Surgery
+Category-header rows have a blank Part (col A) and a non-blank Description (col B). The script uses these to group SKUs in the output.
 
-The script does **not** use openpyxl to write the `.xlsm`. Instead it treats the file as a ZIP archive and edits only the target sheet's XML (`xl/worksheets/sheetN.xml`) directly. Every other entry in the ZIP (drawings, shapes, VBA binary, other sheets) is copied byte-for-byte. This avoids the openpyxl limitation that corrupts drawing shapes when saving macro-enabled workbooks.
+### 2. Output — Sales BOM (`Excel/CustomerBOM/[CustomerName].xlsx`)
 
-openpyxl is still used read-only to parse the source `Customer-[name].xlsx` files.
+Named identically to the input file. Produced fresh on every run.
 
-## BOM / Full Price List Button Behavior
+**Sheet: `BOM`**
 
-The `OCI_OptA` sheet has two view-toggle buttons driven by VBA macros:
+| Row | Content |
+|-----|---------|
+| 1 | Discount input: label in G1, yellow input cell in H1 (default `0%`) |
+| 2 | Blank spacer |
+| 3 | Column headers (frozen — stays visible while scrolling) |
+| 4+ | Product category headers, SKU data rows, subtotal rows, grand total |
 
-- **Full Price List** (`Cloud_OCA_FPL`): Unhides all rows 17–155. Shows every line in the price list.
-- **My BOM** (`Cloud_OCA_BOM`): Iterates rows 17–155 and hides any row where **column AB = `"BLANK"`**.
+**Columns:**
 
-Column AB contains the formula `=IF(AND(ISBLANK(J),ISBLANK(M),ISBLANK(P),ISBLANK(S),ISBLANK(V),ISBLANK(Y)),"BLANK","ROW")`. A row is visible in My BOM view only when at least one of the six quantity columns (J, M, P, S, V, Y) has a value.
+| Col | Header | Content |
+|-----|--------|---------|
+| A | SKU | Part number from source |
+| B | Description | Product description (width 80) |
+| C | Part Qty | From source |
+| D | Instance Qty | From source |
+| E | Usage Qty | From source |
+| F | Unit Price | From source |
+| G | List Cost / Month | Formula `=C*D*E*F` |
+| H | %DSC Monthly | Formula `=G*(1-$H$1)` — applies discount from H1 |
+| I | List Cost / Year | Formula `=H*12` — based on discounted monthly |
 
-The script writes to column J (Option A quantity) and stamps the AB **cached value** directly (`"ROW"` for populated rows, `"BLANK"` for empty rows). This ensures the macro sees the correct visibility state immediately on button click, without waiting for Excel to recalculate the formula. The script also clears the `hidden` row attribute for all rows 17–81 so the file always opens in a fully visible state regardless of which view was active when it was last saved.
+**Grouping rows:**
+- **Category header** — spans all 9 columns, light pink fill, dark red text
+- **Subtotal** — sums G, H, I for the category group, light grey fill
+- **Grand Total** — sums all subtotals, bright red fill, white text
 
-## Reusing the Template for a New Customer
+### 3. Script Logic (`generate_bom.py`)
 
-1. Rename `Cloud-BOM-Testcustomer.xlsm` → `Cloud-BOM-[NewName].xlsm`
-2. Place the matching `Customer-[NewName].xlsx` export in `Excel/CustomerBOM/`
-3. Run `python3 populate_bom.py`
+1. **Parse** the source `.xlsx` — iterates rows, identifies category-header rows (blank Part, non-blank Description) and SKU rows (Part starts with `B`)
+2. **Build** the output workbook from scratch using openpyxl — applies styles, writes formulas, sets column widths, freezes panes
+3. **Save** to `Excel/CustomerBOM/[name].xlsx`
 
-The script clears rows 17–81 before writing, so previous customer data is always replaced cleanly.
+The script does not modify the source file. All cost columns in the output are live Excel formulas — changing the discount cell (H1) instantly recalculates `%DSC Monthly` and `List Cost / Year` for every row, subtotal, and grand total.
+
+## Discount Feature
+
+The yellow cell **H1** is the only input field a salesperson needs to touch. Enter a decimal:
+- `0` → no discount (default)
+- `0.10` → 10% discount
+- `0.25` → 25% discount
+
+All downstream values recalculate automatically.
+
+## Adding a New Customer
+
+1. Export the customer's sizing from Oracle's online pricing calculator as `.xlsx`
+2. Place the file in `Excel/` (any name — the output will use the same name)
+3. Run `python3 generate_bom.py`
+4. Open `Excel/CustomerBOM/[name].xlsx` in Excel
+
+The script overwrites any existing output file with the same name, so re-running after a pricing update is always safe.
+
+## Color Scheme
+
+| Element | Fill | Text |
+|---------|------|------|
+| Column headers | Bright red `FF0000` | White |
+| Category headers | Very light pink `FFE0E0` | Dark red `990000` |
+| Data rows (odd) | White `FFFFFF` | Dark |
+| Data rows (even) | Near-white `F9F9F9` | Dark |
+| Subtotal rows | Very light grey `F2F2F2` | Dark grey `444444` |
+| Grand Total | Bright red `FF0000` | White |
+| Discount input | Yellow `FFFF99` | Dark |
 
 ## Known Constraints
 
-- `Cloud-BOM-[name].xlsm` must already exist before running the script — the script does not create new BOM files from a blank template.
-- The script supports up to 65 SKUs per customer (rows 17–81). If a source file contains more, the extras are silently dropped.
-- Macros in the `.xlsm` are never executed by the script. The VBA binary is preserved but Python has no ability to run it.
-- Always close the `.xlsm` in Excel before running the script. Writing to an open file produces a corrupt ZIP.
+- The source file must follow Oracle's standard calculator export format (Part in col A, Description in col B, quantities in cols C–E, unit price in col F).
+- The script supports any number of SKUs and categories — there is no row cap.
+- Always close the output `.xlsx` in Excel before re-running. Writing to an open file will fail.
+- `SAMPLE.xlsx` in `Excel/` is a reference layout example — it is excluded from auto-glob processing.
+
+## Legacy Notes
+
+`populate_bom.py` was the original automation script. It used ZIP/XML surgery to write SKUs and quantities into pre-built macro-enabled `.xlsm` template files (`Cloud-BOM-[name].xlsm`) that contained VBA row-visibility toggle buttons. That approach is superseded by `generate_bom.py`, which builds the output workbook from scratch and requires no pre-existing template.
